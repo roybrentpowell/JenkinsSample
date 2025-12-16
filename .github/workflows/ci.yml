@@ -1,0 +1,357 @@
+# GitHub Actions sample pipeline equivalent to current Jenkins pipeline
+# - CI: build, test, lint, code quality, security scan, build & push container
+# - Optional deploy (manual via workflow_dispatch with environment approvals)
+# Adjust branches, versions, and tools as needed.
+
+name: CI
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+  schedule:
+    - cron: "0 2 * * *" # nightly run (~02:00)
+  workflow_dispatch:
+    inputs:
+      env:
+        type: choice
+        description: Target environment for deployment
+        options: [ dev, staging, prod ]
+        required: true
+        default: dev
+      deploy:
+        type: boolean
+        description: Perform deployment after build
+        default: false
+      run_sonar:
+        type: boolean
+        description: Run SonarQube/SonarCloud analysis
+        default: true
+      run_security_scan:
+        type: boolean
+        description: Run security scanning (Snyk/Trivy)
+        default: true
+      app_name:
+        type: string
+        description: Override application name (defaults to medical-trial-portal)
+        required: false
+      image_tag:
+        type: string
+        description: Override image tag (default computed from timestamp+short SHA)
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # Default app name; can be overridden with repository variable APP_NAME or workflow_dispatch input
+  APP_NAME: ${{ vars.APP_NAME || 'medical-trial-portal' }}
+
+jobs:
+  build:
+    name: Build, Test, Lint
+    runs-on: ubuntu-latest
+    outputs:
+      build_version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compute version metadata
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TS="$(date +%Y.%m.%d.%H%M%S)"
+          # If manually provided via dispatch, honor it, otherwise compute
+          VERSION_INPUT="${{ github.event_name == 'workflow_dispatch' && inputs.image_tag || '' }}"
+          VERSION="${VERSION_INPUT:-${TS}-${SHORT_SHA}}"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Computed build version: ${VERSION}"
+
+      # NodeJS path (conditional)
+      - name: Setup Node
+        if: ${{ hashFiles('package.json') != '' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Node Install
+        if: ${{ hashFiles('package.json') != '' }}
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install
+          fi
+
+      - name: Node Build
+        if: ${{ hashFiles('package.json') != '' }}
+        run: npm run build --if-present
+
+      - name: Node Test
+        if: ${{ hashFiles('package.json') != '' }}
+        run: npm test --if-present -- --ci || true
+
+      - name: Node Lint
+        if: ${{ hashFiles('package.json') != '' }}
+        run: npm run lint --if-present || true
+
+      # Maven path (conditional)
+      - name: Setup Java
+        if: ${{ hashFiles('pom.xml') != '' }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Maven Resolve
+        if: ${{ hashFiles('pom.xml') != '' }}
+        run: mvn -B -U -DskipTests dependency:resolve dependency:resolve-plugins
+
+      - name: Maven Package
+        if: ${{ hashFiles('pom.xml') != '' }}
+        run: mvn -B -DskipTests package
+
+      - name: Maven Test
+        if: ${{ hashFiles('pom.xml') != '' }}
+        run: mvn -B test
+
+      # .NET path (conditional)
+      - name: Setup .NET
+        if: ${{ hashFiles('**/*.sln') != '' }}
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Dotnet Restore
+        if: ${{ hashFiles('**/*.sln') != '' }}
+        run: dotnet restore
+
+      - name: Dotnet Build
+        if: ${{ hashFiles('**/*.sln') != '' }}
+        run: dotnet build --configuration Release
+
+      - name: Dotnet Test
+        if: ${{ hashFiles('**/*.sln') != '' }}
+        run: dotnet test --configuration Release || true
+
+      # Publish test reports (if present)
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            **/junit*.xml
+            **/TEST-*.xml
+            **/test-results/**/*.xml
+            **/surefire-reports/*.xml
+            **/failsafe-reports/*.xml
+            **/TestResults/*.xml
+          if-no-files-found: ignore
+
+  sonar:
+    name: Code Quality (Sonar)
+    runs-on: ubuntu-latest
+    needs: build
+    if: |
+      secrets.SONAR_TOKEN != '' &&
+      (github.event_name != 'workflow_dispatch' || inputs.run_sonar == true)
+    steps:
+      - uses: actions/checkout@v4
+      # Example: self-hosted SonarQube CLI. Replace with SonarCloud action if applicable.
+      - name: SonarQube Scan
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y unzip
+          curl -sSLo scanner.zip https://binaries.sonarsource.com/Distribution/sonar-scanner-cli/sonar-scanner-cli-5.0.1.3006-linux.zip
+          unzip -q scanner.zip
+          ./sonar-scanner-*/bin/sonar-scanner \
+            -Dsonar.projectKey=${{ env.APP_NAME }} \
+            -Dsonar.projectVersion=${{ needs.build.outputs.build_version }}
+
+  security:
+    name: Security Scan
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'workflow_dispatch' || inputs.run_security_scan == true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Snyk dependency scan (optional)
+        if: ${{ secrets.SNYK_TOKEN != '' }}
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          npm i -g snyk || true
+          if [ -f package.json ]; then snyk test --severity-threshold=medium || true; fi
+          if [ -f pom.xml ]; then snyk test --file=pom.xml --package-manager=maven --severity-threshold=medium || true; fi
+          # Add dotnet scanning if required
+
+  docker:
+    name: Build & Push Image
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set image variables
+        id: img
+        shell: bash
+        run: |
+          REPO="${{ secrets.DOCKER_REGISTRY }}/${{ secrets.DOCKER_REPOSITORY }}"
+          TAG="${{ needs.build.outputs.build_version }}"
+          echo "repo=${REPO}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Login to container registry (username/password)
+        if: ${{ secrets.DOCKER_USERNAME != '' && secrets.DOCKER_PASSWORD != '' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.DOCKER_REGISTRY }}
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      # If using GHCR, you can rely on GITHUB_TOKEN with packages:write permission
+      # - name: Login to GHCR (example)
+      #   if: ${{ secrets.DOCKER_REGISTRY == 'ghcr.io' }}
+      #   uses: docker/login-action@v3
+      #   with:
+        #   registry: ghcr.io
+        #   username: ${{ github.actor }}
+        #   password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          push: true
+          tags: |
+            ${{ steps.img.outputs.repo }}:${{ steps.img.outputs.tag }}
+            ${{ steps.img.outputs.repo }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy image scan (optional)
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_security_scan == true }}
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.img.outputs.repo }}:${{ steps.img.outputs.tag }}
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+          exit-code: "0"
+
+      - name: Write deployment record
+        shell: bash
+        run: |
+          cat > deployment_record.json <<EOF
+          {
+            "issueKey":"AUAT-12483",
+            "appName":"${{ env.APP_NAME }}",
+            "env":"ci-only",
+            "runNumber":"${{ github.run_number }}",
+            "buildVersion":"${{ needs.build.outputs.build_version }}",
+            "git":{"ref":"${{ github.ref }}","sha":"${{ github.sha }}"},
+            "image":"${{ steps.img.outputs.repo }}:${{ steps.img.outputs.tag }}",
+            "timestamp":"$(date -Iseconds)"
+          }
+          EOF
+
+      - name: Upload deployment record
+        uses: actions/upload-artifact@v4
+        with:
+          name: deployment_record
+          path: deployment_record.json
+
+  deploy:
+    name: Deploy (Helm/Kubectl)
+    runs-on: ubuntu-latest
+    needs: docker
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.deploy == true }}
+    environment: ${{ inputs.env }}
+    concurrency:
+      group: deploy-${{ inputs.env }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine tag
+        id: meta
+        shell: bash
+        run: |
+          # If an explicit dispatch image_tag was given, use it; else use build_version from build job
+          TAG_INPUT="${{ inputs.image_tag }}"
+          FALLBACK="${{ needs.build.outputs.build_version }}"
+          TAG="${TAG_INPUT:-$FALLBACK}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Setup Helm
+        uses: azure/setup-helm@v4
+
+      - name: Load kubeconfig from environment secret
+        shell: bash
+        run: |
+          echo "${KUBECONFIG_B64}" | base64 -d > $HOME/.kube/config
+          chmod 600 $HOME/.kube/config
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+
+      - name: Helm deploy (with env values if present)
+        shell: bash
+        env:
+          DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
+          DOCKER_REPOSITORY: ${{ secrets.DOCKER_REPOSITORY }}
+          APP_NAME: ${{ env.APP_NAME }}
+        run: |
+          IMAGE="${DOCKER_REGISTRY}/${DOCKER_REPOSITORY}"
+          VALUES="ci/deploy/values-${{ inputs.env }}.yaml"
+          if [ -d "charts/${APP_NAME}" ]; then
+            if [ -f "$VALUES" ]; then
+              helm upgrade --install "${APP_NAME}" "./charts/${APP_NAME}" \
+                -f "$VALUES" \
+                --set image.repository="${IMAGE}" \
+                --set image.tag="${{ steps.meta.outputs.tag }}" \
+                --namespace "${{ inputs.env }}" --create-namespace
+            else
+              helm upgrade --install "${APP_NAME}" "./charts/${APP_NAME}" \
+                --set image.repository="${IMAGE}" \
+                --set image.tag="${{ steps.meta.outputs.tag }}" \
+                --namespace "${{ inputs.env }}" --create-namespace
+            fi
+            kubectl -n "${{ inputs.env }}" rollout status deploy/${APP_NAME} --timeout=5m
+          else
+            kubectl -n "${{ inputs.env }}" set image deployment/${APP_NAME} ${APP_NAME}="${IMAGE}:${{ steps.meta.outputs.tag }}" || true
+            kubectl -n "${{ inputs.env }}" rollout status deploy/${APP_NAME} --timeout=5m
+          fi
+
+      - name: Upload deployment record
+        shell: bash
+        run: |
+          cat > deployment_record.json <<EOF
+          {
+            "issueKey":"AUAT-12483",
+            "appName":"${{ env.APP_NAME }}",
+            "env":"${{ inputs.env }}",
+            "runId":"${{ github.run_id }}",
+            "git":{"ref":"${{ github.ref }}","sha":"${{ github.sha }}"},
+            "image":"${{ secrets.DOCKER_REGISTRY }}/${{ secrets.DOCKER_REPOSITORY }}:${{ steps.meta.outputs.tag }}",
+            "timestamp":"$(date -Iseconds)"
+          }
+          EOF
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deployment_record_${{ inputs.env }}
+          path: deployment_record.json
