@@ -1,0 +1,95 @@
+# ci/deploy/values-dev.yaml
+# Helm values for "dev" environment
+# These values are referenced by the Jenkinsfile's Deploy stage when present.
+# The Jenkinsfile also sets image.repository and image.tag via --set, so those
+# are intentionally duplicated here as defaults but will be overridden by Jenkins.
+
+app:
+  name: medical-trial-portal
+  env: dev
+
+image:
+  repository: registry.example.com/org/medical-trial-portal
+  # NOTE: Jenkins overrides tag with the computed ${BUILD_VERSION}
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+  annotations: {}
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: dev.medical-trial-portal.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  annotations:
+    kubernetes.io/ingress.class: nginx
+
+resources:
+  requests:
+    cpu: "100m"
+    memory: "256Mi"
+  limits:
+    cpu: "500m"
+    memory: "512Mi"
+
+env:
+  # Example environment variables; adapt to your app
+  - name: NODE_ENV
+    value: "development"
+  - name: LOG_LEVEL
+    value: "debug"
+  - name: API_BASE_URL
+    value: "https://dev-api.medical-trial-portal.example.com"
+
+# Optional ConfigMap data that your chart can mount or consume
+config:
+  FEATURE_FLAGS: "beta-feature-a=true,beta-feature-b=false"
+  APP_TIMEZONE: "UTC"
+  APP_LOCALE: "en-US"
+
+# Optional existing secret references (created out-of-band)
+secrets:
+  useExisting: true
+  names:
+    - mtp-dev-app-secrets
+    - mtp-dev-db-secrets
+
+livenessProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: 8080
+  initialDelaySeconds: 20
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 6
+
+readinessProbe:
+  enabled: true
+  httpGet:
+    path: /ready
+    port: 8080
+  initialDelaySeconds: 10
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 6
+
+autoscaling:
+  enabled: false
+  minReplicas: 1
+  maxReplicas: 2
+  targetCPUUtilizationPercentage: 75
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

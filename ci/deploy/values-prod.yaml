@@ -1,0 +1,89 @@
+# ci/deploy/values-prod.yaml
+# Helm values for "prod" environment
+
+app:
+  name: medical-trial-portal
+  env: prod
+
+image:
+  repository: registry.example.com/org/medical-trial-portal
+  # Jenkins overrides tag via --set image.tag=${BUILD_VERSION}
+  tag: latest
+  pullPolicy: IfNotPresent
+
+replicaCount: 3
+
+service:
+  type: ClusterIP
+  port: 80
+  targetPort: 8080
+  annotations: {}
+
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: medical-trial-portal.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  annotations:
+    kubernetes.io/ingress.class: nginx
+
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "2"
+    memory: "2Gi"
+
+env:
+  - name: NODE_ENV
+    value: "production"
+  - name: LOG_LEVEL
+    value: "warn"
+  - name: API_BASE_URL
+    value: "https://api.medical-trial-portal.example.com"
+
+config:
+  FEATURE_FLAGS: "beta-feature-a=false,beta-feature-b=false"
+  APP_TIMEZONE: "UTC"
+  APP_LOCALE: "en-US"
+
+secrets:
+  useExisting: true
+  names:
+    - mtp-prod-app-secrets
+    - mtp-prod-db-secrets
+
+livenessProbe:
+  enabled: true
+  httpGet:
+    path: /healthz
+    port: 8080
+  initialDelaySeconds: 20
+  periodSeconds: 10
+  timeoutSeconds: 2
+  failureThreshold: 6
+
+readinessProbe:
+  enabled: true
+  httpGet:
+    path: /ready
+    port: 8080
+  initialDelaySeconds: 10
+  periodSeconds: 5
+  timeoutSeconds: 2
+  failureThreshold: 6
+
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 65
+
+nodeSelector: {}
+tolerations: []
+affinity: {}
